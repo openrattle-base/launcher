@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenRattle x402 launch API
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/node /opt/openrattle-launcher/current/src/server.js
+# RELAYER_KEY and LAUNCH_ENABLED live here, readable by root only. Optional: PAY_TO, LAUNCH_PRICE_USD,
+# MAX_GAS_ETH, MAX_PER_PAYER_HOUR, MAX_PER_DAY, RPC_URL (see README).
+EnvironmentFile=/etc/openrattle/launcher.env
+Environment=PORT=3195 DATA_FILE=/var/lib/openrattle-launcher/payments.json NODE_ENV=production
+DynamicUser=yes
+StateDirectory=openrattle-launcher
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=400M
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

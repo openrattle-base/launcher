@@ -1,0 +1,171 @@
+// HTTP front of x402 pay-per-launch.
+//
+//   GET  /api/launch   what a launch costs and whether launches are open
+//   POST /api/launch   body { name, symbol, description?, link?, image? }
+//                      without a payment: 402 with a PAYMENT-REQUIRED header (x402 v2)
+//                      with PAYMENT-SIGNATURE: charges the USDC, launches, answers with the token
+import { createServer } from 'node:http';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { NETWORK, ROUTE, USDC, INPUT_SCHEMA, parseBody, readConfig } from './config.js';
+import { runPaidLaunch } from './flow.js';
+import { openStore } from './store.js';
+
+const MAX_BODY = 8 * 1024;
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(Object.assign(new Error('body too large'), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null')); } catch { reject(Object.assign(new Error('the body is not valid JSON'), { status: 400 })); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers });
+  res.end(JSON.stringify(body ?? {}));
+}
+
+/** Fixed-window counter per key, in memory. */
+function limiter() {
+  const hits = new Map();
+  return (key, max, windowMs) => {
+    const now = Date.now();
+    const h = hits.get(key);
+    if (!h || now > h.until) { hits.set(key, { n: 1, until: now + windowMs }); return false; }
+    h.n += 1;
+    return h.n > max;
+  };
+}
+
+/** `chain` is injected so the server can be tested without a key or a network. */
+export function createApp(cfg, chain, store) {
+  const limited = limiter();
+  const scan = (hash) => `https://basescan.org/tx/${hash}`;
+  const payment = (payer, tx) => ({ payer, amount_usdc: cfg.priceUsd, tx, basescan: tx ? scan(tx) : null });
+
+  async function status() {
+    if (!cfg.enabled) return { live: false, reason: 'not configured', network: NETWORK, asset: USDC };
+    let funded = null;
+    try { funded = (await chain.balance()) >= BigInt(Math.round(cfg.maxGasEth * 2e18)); } catch { /* unknown */ }
+    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, price_usdc: cfg.priceUsd, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA };
+  }
+
+  function reply(res, out) {
+    switch (out.kind) {
+      case 'launched':
+        return send(res, 200, {
+          ok: true, status: 'launched', token: out.token, name: out.input.name, symbol: out.input.symbol, creator: out.payer,
+          launch_tx: out.launchTx, url: `https://www.clanker.world/clanker/${out.token}`, basescan: scan(out.launchTx),
+          payment: payment(out.payer, out.settleTx), ...(out.replay ? { replay: true } : {}),
+        }, out.headers);
+      case 'pending':
+        return send(res, 202, { ok: false, status: 'pending', launch_tx: out.launchTx, basescan: scan(out.launchTx), payment: payment(out.payer, out.settleTx), retry_same_payment: true, message: 'The launch was sent and is not confirmed yet. Do not pay again: send this same request with the same PAYMENT-SIGNATURE header in a minute to get the result.' });
+      case 'paid':
+        console.error('[launch] paid, not launched:', out.payer, out.reason);
+        return send(res, 502, { ok: false, status: 'paid', payment: payment(out.payer, out.settleTx), retry_same_payment: true, message: 'The payment settled but the launch is not on chain. Do not pay again: send this same request with the same PAYMENT-SIGNATURE header and it launches without another charge.' }, out.headers);
+      case 'uncertain':
+        console.error('[launch] uncertain send:', out.payer, out.reason);
+        return send(res, 502, { ok: false, status: 'uncertain', payment: payment(out.payer, out.settleTx), message: `The payment settled and the launch may or may not have been sent. It is not retried automatically, because a second send could launch a second token. Check ${cfg.siteUrl} for contact and quote the payment transaction.` });
+      case 'settling':
+        console.error('[launch] settlement outcome unknown:', out.reason);
+        return send(res, 503, { ok: false, status: 'settling', retry_same_payment: true, message: 'The payment is still settling. Do not pay again: send this same request with the same PAYMENT-SIGNATURE header shortly.' }, { 'retry-after': String(out.retryAfterS) });
+      case 'payment':
+        return send(res, out.response.status, out.response.body ?? {}, out.response.headers);
+      case 'expired':
+        return send(res, 402, { error: 'this payment authorization expired without being charged. Send the request again without a payment header to get a fresh PAYMENT-REQUIRED.' });
+      default:
+        return send(res, out.status, { error: out.error });
+    }
+  }
+
+  async function launch(req, res) {
+    if (!cfg.enabled) return send(res, 503, { error: 'launches are not enabled on this server yet' });
+    const ip = req.headers['x-real-ip'] ?? req.socket.remoteAddress ?? '';
+    if (limited(`ip:${ip}`, 60, 60 * 60_000)) return send(res, 429, { error: 'slow down: too many launch requests from this address. Nothing was charged.' });
+    let body;
+    try { body = await readJson(req); } catch (e) { return send(res, e.status ?? 400, { error: e.message }); }
+    const parsed = parseBody(body);
+    if (!parsed.ok) return send(res, 400, { error: parsed.error });
+
+    const { authorizationIn, payKeyOf } = await import('./chain.js');
+    const ctx = chain.context(req, body);
+    const header = req.headers['payment-signature'];
+    if (!header) {
+      if (req.headers['x-payment']) return send(res, 400, { error: 'this endpoint speaks x402 v2: send the payment in the PAYMENT-SIGNATURE header' });
+      let r;
+      try { r = await chain.process(ctx); } catch (e) { console.error('[launch] x402 server unavailable:', e.message); return send(res, 503, { error: 'payments are unavailable right now. Nothing was charged. Try again shortly.' }); }
+      return r.type === 'payment-error' ? send(res, r.response.status, r.response.body ?? {}, r.response.headers) : send(res, 500, { error: 'payment was not requested; nothing was charged' });
+    }
+    const auth = authorizationIn(header);
+    if (!auth) return send(res, 400, { error: 'unreadable payment: pay with USDC on Base using the exact scheme (EIP-3009 authorization), as the PAYMENT-REQUIRED header describes' });
+
+    let verified = null;
+    const deps = {
+      nowS: () => Math.floor(Date.now() / 1000),
+      store,
+      async verify() {
+        const r = await chain.process(ctx);
+        if (r.type === 'payment-error') return { ok: false, response: r.response };
+        if (r.type !== 'payment-verified') return { ok: false, response: { status: 500, headers: {}, body: { error: 'payment was not requested; nothing was charged' } } };
+        verified = r;
+        return { ok: true, payer: auth.from };
+      },
+      limit(payer) {
+        if (store.countSince(60 * 60_000, payer) >= cfg.perPayerHour) return `launch limit reached (${cfg.perPayerHour} an hour per wallet).`;
+        if (store.countSince(24 * 60 * 60_000) >= cfg.perDay) return 'the daily launch limit of this service is reached. Try again tomorrow.';
+        return null;
+      },
+      settle: () => chain.settle(verified, ctx),
+      authorizationUsed: () => chain.authorizationUsed(auth),
+      plan: (payer, input) => chain.plan(payer, input),
+      send: (payer, input, onSent) => chain.send(payer, input, onSent),
+      receipt: (hash) => chain.receipt(hash),
+    };
+    let out;
+    try {
+      out = await runPaidLaunch(deps, payKeyOf(auth), parsed.input, auth);
+    } catch (e) {
+      console.error('[launch] internal error', e);
+      return send(res, 500, { error: 'internal error. Send the same request again with the same PAYMENT-SIGNATURE header: a payment is never charged twice.', retry_same_payment: true });
+    }
+    return reply(res, out);
+  }
+
+  return async (req, res) => {
+    const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '');
+    if (path !== ROUTE) return send(res, 404, { error: 'not_found' });
+    try {
+      if (req.method === 'GET') return send(res, 200, await status());
+      if (req.method === 'POST') return await launch(req, res);
+      return send(res, 405, { error: 'method_not_allowed' }, { allow: 'GET, POST' });
+    } catch (e) {
+      console.error('[launch] unhandled', e);
+      return send(res, 500, { error: 'internal error' });
+    }
+  };
+}
+
+// started directly (through a symlink too), not imported by a test
+const direct = (() => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
+if (direct) {
+  const cfg = readConfig();
+  let chain = null;
+  if (cfg.enabled) {
+    const { createChain } = await import('./chain.js');
+    chain = createChain(cfg);
+    chain.init().catch((e) => console.error('[launch] x402 server did not start:', e.message));
+    console.log(`[launch] relayer ${chain.relayer}, payments to ${chain.payTo}, ${cfg.priceUsd} USDC a launch`);
+  } else {
+    console.log(`[launch] disabled, missing: ${cfg.missing.join(', ')}`);
+  }
+  createServer(createApp(cfg, chain, openStore(cfg.enabled ? cfg.dataFile : null))).listen(cfg.port, '127.0.0.1', () => console.log(`[launch] listening on 127.0.0.1:${cfg.port}`));
+}

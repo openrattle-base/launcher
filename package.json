@@ -1,0 +1,19 @@
+{
+  "name": "@openrattle/launcher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "x402 pay-per-launch: one paid HTTP request launches a Clanker v5 token on Base, with no gas for the payer",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "@x402/core": "^2.34.0",
+    "@x402/evm": "^2.34.0",
+    "clanker-sdk": "^5.1.1",
+    "viem": "^2.49.3"
+  }
+}

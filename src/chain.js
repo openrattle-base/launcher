@@ -91,6 +91,13 @@ export function createChain(cfg) {
     init,
     balance: () => pub.getBalance({ address: relayer }),
 
+    /**
+     * True when `signature` is `address` signing `message`. Plain wallets are checked by recovery,
+     * smart wallets by asking Base: ERC-1271 for a deployed one, ERC-6492 for one not deployed yet.
+     * Throws when Base cannot be reached, so an unverifiable signature is never taken as good.
+     */
+    verifySignature: (address, message, signature) => pub.verifyMessage({ address, message, signature }),
+
     /** Builds the request context the x402 server reads. */
     context(req, body) {
       const adapter = {

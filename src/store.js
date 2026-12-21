@@ -8,6 +8,12 @@ export function openStore(file) {
   if (file) {
     try { rows = JSON.parse(readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
+  // nonces of signed launch requests, kept until they expire so none works twice
+  const nonceFile = file ? `${file}.nonces` : null;
+  let nonces = {};
+  if (nonceFile) {
+    try { nonces = JSON.parse(readFileSync(nonceFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   const held = new Set();
   const save = () => {
     if (!file) return;
@@ -25,6 +31,19 @@ export function openStore(file) {
       rows[row.payKey] = { ...row, status: 'settling', settleTx: null, launchTx: null, token: null, createdAt: Date.now(), updatedAt: Date.now() };
       held.add(row.payKey);
       save();
+      return true;
+    },
+    /** Marks a nonce as used. False when it was used before. */
+    useNonce(nonce, expiresS) {
+      const now = Math.floor(Date.now() / 1000);
+      for (const [k, until] of Object.entries(nonces)) if (until < now - 600) delete nonces[k];
+      if (nonces[nonce] !== undefined) return false;
+      nonces[nonce] = expiresS;
+      if (nonceFile) {
+        mkdirSync(dirname(nonceFile), { recursive: true });
+        writeFileSync(`${nonceFile}.tmp`, JSON.stringify(nonces));
+        renameSync(`${nonceFile}.tmp`, nonceFile);
+      }
       return true;
     },
     remove(payKey) { delete rows[payKey]; held.delete(payKey); save(); },

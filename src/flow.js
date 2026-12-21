@@ -78,11 +78,12 @@ export async function runPaidLaunch(deps, payKey, input, auth) {
 }
 
 /**
- * A launch nobody pays for: the relayer covers the gas and the named wallet becomes the creator.
- * The row is keyed by the wallet, so a wallet gets one launch and a repeat of the same request
- * picks up where the first one stopped instead of launching again.
+ * A launch nobody pays for: the relayer covers the gas and the wallet that signed the request
+ * becomes the creator. The caller has already checked the signature. The row is keyed by the
+ * wallet, so a wallet gets one launch and a repeat of the same request picks up where the first one
+ * stopped instead of launching again. `proof` is the signed request; its nonce starts one launch.
  */
-export async function runFreeLaunch(deps, wallet, input, ip) {
+export async function runFreeLaunch(deps, wallet, input, ip, proof = null) {
   const { store } = deps;
   const key = `free:${wallet}`;
   const seen = store.get(key);
@@ -96,7 +97,8 @@ export async function runFreeLaunch(deps, wallet, input, ip) {
   }
   const limit = deps.limit(wallet, ip);
   if (limit) return { kind: 'refused', status: 429, error: limit };
-  if (!store.insert({ payKey: key, payer: wallet, input, free: true, ip })) return { kind: 'refused', status: 409, error: 'this launch is already being processed. Send the same request again in a moment.' };
+  if (proof && !store.useNonce(proof.nonce, proof.expires)) return { kind: 'refused', status: 409, error: 'this signature was already used. Sign the launch again.' };
+  if (!store.insert({ payKey: key, payer: wallet, input, free: true, ip, ...(proof ? { proof } : {}) })) return { kind: 'refused', status: 409, error: 'this launch is already being processed. Send the same request again in a moment.' };
   store.setPaid(key, null); // nothing to settle: a restart mid-way resumes at the launch
   try {
     await deps.plan(wallet, input);

@@ -165,10 +165,10 @@ test('body: name and symbol required, links must be https, ticker cleaned', () =
   assert.deepEqual(parseBody({ name: ' Tip Jar ', symbol: '$tip!', link: 'https://a.b/c' }).input, { name: 'Tip Jar', symbol: 'TIP', link: 'https://a.b/c' });
 });
 
-test('token: the payer is the token admin and the launch is tagged with the openrattle interface', () => {
+test('token: the payer is the token admin and the launch is tagged with the OpenRattle interface', () => {
   const t = tokenFor(PAYER, { name: 'Tip Jar', symbol: 'TIP', link: 'https://a.b/', description: 'd' });
   assert.equal(t.tokenAdmin, PAYER);
-  assert.deepEqual(t.context, { interface: 'openrattle', platform: 'openrattle' });
+  assert.deepEqual(t.context, { interface: 'OpenRattle', platform: 'OpenRattle' });
   assert.deepEqual(t.metadata, { description: 'd', socialMediaUrls: [{ platform: 'website', url: 'https://a.b/' }] });
   assert.equal(t.devBuy, undefined);
 });
@@ -240,43 +240,175 @@ function http(app, body, headers = {}) {
     app(req, res);
   });
 }
-const fakeChain = (sent) => ({
+// signed free launches: real keys sign, and the fake chain checks them the way a plain wallet is checked
+const { verifyMessage } = await import('viem');
+const { generatePrivateKey, privateKeyToAccount } = await import('viem/accounts');
+const { launchMessage, parseProof } = await import('../src/config.js');
+
+const fakeChain = (sent, over = {}) => ({
   relayer: '0xrelayer', payTo: '0xrelayer', balance: async () => 10n ** 18n, context: () => ({}),
   plan: async () => {},
   send: async (payer, input, onSent) => { sent.push(payer); onSent('0xl', '0xt'); return { hash: '0xl', token: `0xtoken${sent.length}`, status: 'success' }; },
   receipt: async () => 'success',
+  verifySignature: (address, message, signature) => verifyMessage({ address, message, signature }),
+  ...over,
 });
-const CFG = { enabled: true, free: true, freePerDay: 3, freePerIpDay: 2, perWallet: 1, perPayerHour: 5, perDay: 500, priceUsd: '0.05', maxGasEth: 0.0001, siteUrl: 'https://x' };
-const W = (n) => `0x${String(n).padStart(40, '0')}`;
+const CFG = { enabled: true, free: true, freePerDay: 3, freePerIpDay: 2, perWallet: 1, perPayerHour: 5, perDay: 500, priceUsd: '0.05', maxGasEth: 0.0001, siteUrl: 'https://x', signDomain: 'openrattle.test' };
+const person = () => privateKeyToAccount(generatePrivateKey());
+const nowS = () => Math.floor(Date.now() / 1000);
+let counter = 0;
+const newNonce = () => (counter += 1).toString(16).padStart(32, '0');
 
-test('over HTTP: free launch works, then the per-connection and per-wallet limits hold', async () => {
+/** A complete signed request body. `as` signs a different message than the one sent, to forge with. */
+async function signed(account, input, { as = {}, nonce = newNonce(), expires = nowS() + 300, domain = CFG.signDomain } = {}) {
+  const creator = account.address.toLowerCase();
+  const signature = await account.signMessage({ message: launchMessage({ domain, creator, name: input.name, symbol: input.symbol, nonce, expires, ...as }) });
+  return { ...input, wallet: creator, signature, nonce, expires };
+}
+
+test('the signed message names the site, the chain, the creator, the token, a nonce and an expiry', () => {
+  const text = launchMessage({ domain: 'openrattle.dev', creator: PAYER, name: 'Tip Jar', symbol: 'TIP', nonce: 'ab'.repeat(16), expires: 1_800_000_000 });
+  assert.equal(text, [
+    'openrattle.dev wants you to confirm a free token launch on Base.',
+    '',
+    'Signing is free. It sends no transaction, moves no funds and approves nothing.',
+    '',
+    `Creator: ${PAYER}`,
+    'Name: Tip Jar',
+    'Ticker: TIP',
+    'Chain ID: 8453',
+    `Nonce: ${'ab'.repeat(16)}`,
+    'Expires: 2027-01-15T08:00:00.000Z',
+  ].join('\n'));
+});
+
+test('proof: signature, nonce and a near expiry are all required', () => {
+  const good = { signature: '0x' + 'ab'.repeat(65), nonce: 'cd'.repeat(16), expires: 1000 };
+  assert.equal(parseProof(good, 900).ok, true);
+  assert.equal(parseProof({ ...good, signature: undefined }, 900).ok, false);
+  assert.equal(parseProof({ ...good, signature: 'abc' }, 900).ok, false);
+  assert.equal(parseProof({ ...good, nonce: 'CD'.repeat(16) }, 900).ok, false);
+  assert.equal(parseProof({ ...good, nonce: '1' }, 900).ok, false);
+  assert.equal(parseProof({ ...good, expires: '1000' }, 900).ok, false);
+  assert.match(parseProof(good, 1000).error, /expired/);
+  assert.match(parseProof({ ...good, expires: 900 + 3600 }, 900).error, /too far/);
+});
+
+test('a name cannot carry a line break into the signed message', () => {
+  assert.equal(parseBody({ name: 'A\nTicker: B', symbol: 'A' }).ok, false);
+});
+
+test('over HTTP: a launch signed by its creator works, then the per-connection and per-wallet limits hold', async () => {
   const sent = [];
   const app = createApp(CFG, fakeChain(sent), openStore(null));
-  const a = await http(app, { ...INPUT, wallet: W(1) });
+  const [p1, p2, p3] = [person(), person(), person()];
+  const a = await http(app, await signed(p1, INPUT));
   assert.equal(a.status, 200);
-  assert.equal(a.body.creator, W(1));
+  assert.equal(a.body.creator, p1.address.toLowerCase());
   assert.equal(a.body.payment, undefined);
-  const sameWallet = await http(app, { name: 'B', symbol: 'BBB', wallet: W(1) });
+  assert.deepEqual(sent, [p1.address.toLowerCase()]);
+  const sameWallet = await http(app, await signed(p1, { name: 'B', symbol: 'BBB' }));
   assert.equal(sameWallet.status, 409);
-  assert.equal((await http(app, { name: 'C', symbol: 'CCC', wallet: W(2) })).status, 200);
-  const thirdFromSameIp = await http(app, { name: 'D', symbol: 'DDD', wallet: W(3) });
+  assert.equal((await http(app, await signed(p2, { name: 'C', symbol: 'CCC' }))).status, 200);
+  const thirdFromSameIp = await http(app, await signed(p3, { name: 'D', symbol: 'DDD' }));
   assert.equal(thirdFromSameIp.status, 429);
   assert.equal(sent.length, 2);
   assert.equal((await http(app, { name: 'E', symbol: 'EEE', wallet: 'nope' })).status, 400);
 });
 
+test('over HTTP: a wallet named without a signature is refused and nothing is sent', async () => {
+  const sent = [];
+  const app = createApp(CFG, fakeChain(sent), openStore(null));
+  const r = await http(app, { ...INPUT, wallet: person().address });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /signature is required/);
+  assert.equal(sent.length, 0);
+});
+
+test('over HTTP: nobody can launch in the name of a wallet they do not hold', async () => {
+  const sent = [];
+  const app = createApp(CFG, fakeChain(sent), openStore(null));
+  const victim = person();
+  const attacker = person();
+  const body = await signed(attacker, INPUT);
+  const r = await http(app, { ...body, wallet: victim.address.toLowerCase() });
+  assert.equal(r.status, 401);
+  assert.match(r.body.message, new RegExp(`Creator: ${victim.address.toLowerCase()}`));
+  assert.equal(sent.length, 0);
+});
+
+test('over HTTP: a signature covers one name, one ticker, one site and one expiry', async () => {
+  const sent = [];
+  const app = createApp(CFG, fakeChain(sent), openStore(null));
+  const p = person();
+  const body = await signed(p, INPUT);
+  assert.equal((await http(app, { ...body, name: 'Other Name' })).status, 401);
+  assert.equal((await http(app, { ...body, symbol: 'OTHER' })).status, 401);
+  assert.equal((await http(app, { ...body, expires: body.expires + 60 })).status, 401);
+  assert.equal((await http(app, { ...body, nonce: newNonce() })).status, 401);
+  assert.equal((await http(app, await signed(p, INPUT, { domain: 'evil.example' }))).status, 401);
+  assert.equal((await http(app, await signed(p, INPUT, { expires: nowS() - 5 }))).status, 400);
+  assert.equal(sent.length, 0);
+  assert.equal((await http(app, body)).status, 200);
+});
+
+test('over HTTP: a signature that cannot be checked is never taken as good', async () => {
+  const sent = [];
+  const app = createApp(CFG, fakeChain(sent, { verifySignature: async () => { throw new Error('rpc down'); } }), openStore(null));
+  assert.equal((await http(app, await signed(person(), INPUT))).status, 503);
+  const unsure = createApp(CFG, fakeChain(sent, { verifySignature: async () => undefined }), openStore(null));
+  assert.equal((await http(unsure, await signed(person(), INPUT))).status, 401);
+  assert.equal(sent.length, 0);
+});
+
+test('over HTTP: a signed request starts one launch; sent again it returns the same token, replayed after a failure it is refused', async () => {
+  const sent = [];
+  let fail = false;
+  const app = createApp(CFG, fakeChain(sent, { plan: async () => { if (fail) throw new Refused('the launch would fail: x. Nothing was charged.', 400); } }), openStore(null));
+  const p = person();
+  const body = await signed(p, INPUT);
+  const first = await http(app, body);
+  const again = await http(app, body);
+  assert.equal(first.status, 200);
+  assert.equal(again.status, 200);
+  assert.equal(again.body.replay, true);
+  assert.equal(again.body.token, first.body.token);
+  assert.equal(sent.length, 1);
+
+  // a request whose launch was refused left no row; its signature still cannot be used a second time
+  const q = person();
+  const refused = await signed(q, { name: 'Q', symbol: 'QQQ' });
+  fail = true;
+  assert.equal((await http(app, refused, { 'x-real-ip': '4.4.4.4' })).status, 400);
+  fail = false;
+  const replay = await http(app, refused, { 'x-real-ip': '4.4.4.4' });
+  assert.equal(replay.status, 409);
+  assert.match(replay.body.error, /already used/);
+  assert.equal((await http(app, await signed(q, { name: 'Q', symbol: 'QQQ' }), { 'x-real-ip': '4.4.4.4' })).status, 200);
+  assert.equal(sent.length, 2);
+});
+
+test('the status answer tells a client what to sign', async () => {
+  const app = createApp(CFG, fakeChain([]), openStore(null));
+  const r = await new Promise((resolve) => app({ method: 'GET', url: '/api/launch', headers: {}, socket: {} }, { writeHead(s) { this.status = s; }, end(t) { resolve(JSON.parse(t)); } }));
+  assert.equal(r.sign.domain, 'openrattle.test');
+  assert.equal(r.sign.chain_id, 8453);
+  assert.match(r.sign.message, /^openrattle\.test wants you to confirm/);
+  assert.deepEqual(r.free_body.required, ['name', 'symbol', 'wallet', 'signature', 'nonce', 'expires']);
+});
+
 test('over HTTP: the daily free cap stops launches from new connections too', async () => {
   const sent = [];
   const app = createApp({ ...CFG, freePerDay: 1 }, fakeChain(sent), openStore(null));
-  assert.equal((await http(app, { ...INPUT, wallet: W(1) }, { 'x-real-ip': '1.1.1.1' })).status, 200);
-  assert.equal((await http(app, { name: 'B', symbol: 'BBB', wallet: W(2) }, { 'x-real-ip': '2.2.2.2' })).status, 429);
+  assert.equal((await http(app, await signed(person(), INPUT), { 'x-real-ip': '1.1.1.1' })).status, 200);
+  assert.equal((await http(app, await signed(person(), { name: 'B', symbol: 'BBB' }), { 'x-real-ip': '2.2.2.2' })).status, 429);
   assert.equal(sent.length, 1);
 });
 
 test('over HTTP: with free launches off, a wallet in the body is refused and nothing is sent', async () => {
   const sent = [];
   const app = createApp({ ...CFG, free: false }, fakeChain(sent), openStore(null));
-  assert.equal((await http(app, { ...INPUT, wallet: W(1) })).status, 403);
+  assert.equal((await http(app, await signed(person(), INPUT))).status, 403);
   assert.equal(sent.length, 0);
 });
 

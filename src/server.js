@@ -4,16 +4,18 @@
 //   POST /api/launch   body { name, symbol, description?, link?, image? }
 //                      without a payment: 402 with a PAYMENT-REQUIRED header (x402 v2)
 //                      with PAYMENT-SIGNATURE: charges the USDC, launches, answers with the token
-//                      with `wallet` in the body and free launches on: launches for nothing, the
-//                      relayer pays the gas and `wallet` becomes the creator. One per wallet.
+//                      with `wallet`, `signature`, `nonce` and `expires` in the body and free
+//                      launches on: launches for nothing. The relayer pays the gas and `wallet`
+//                      becomes the creator, once its signature of the launch message is verified.
+//                      One per wallet.
 import { createServer } from 'node:http';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { NETWORK, ROUTE, USDC, INPUT_SCHEMA, cleanWallet, parseBody, readConfig } from './config.js';
+import { CHAIN_ID, FREE_SCHEMA, NETWORK, ROUTE, SIGN_TTL_S, USDC, INPUT_SCHEMA, cleanWallet, launchMessage, messageTemplate, parseBody, parseProof, readConfig } from './config.js';
 import { runFreeLaunch, runPaidLaunch } from './flow.js';
 import { openStore } from './store.js';
 
-const MAX_BODY = 8 * 1024;
+const MAX_BODY = 32 * 1024; // a smart wallet's signature can run to several kilobytes
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
@@ -60,7 +62,9 @@ export function createApp(cfg, chain, store) {
     if (!cfg.enabled) return { live: false, reason: 'not configured', network: NETWORK, asset: USDC };
     let funded = null;
     try { funded = (await chain.balance()) >= BigInt(Math.round(cfg.maxGasEth * 2e18)); } catch { /* unknown */ }
-    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, free: cfg.free && freeToday() < cfg.freePerDay, price_usdc: cfg.priceUsd, per_wallet: cfg.perWallet, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA };
+    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, free: cfg.free && freeToday() < cfg.freePerDay, price_usdc: cfg.priceUsd, per_wallet: cfg.perWallet, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA,
+      free_body: FREE_SCHEMA,
+      sign: { method: 'personal_sign', domain: cfg.signDomain, chain_id: CHAIN_ID, ttl_s: SIGN_TTL_S, smart_wallets: ['ERC-1271', 'ERC-6492'], message: messageTemplate(cfg.signDomain) } };
   }
 
   function reply(res, out) {
@@ -121,8 +125,21 @@ export function createApp(cfg, chain, store) {
     receipt: (hash) => chain.receipt(hash),
   });
 
-  async function freeLaunch(res, wallet, input, ip) {
+  async function freeLaunch(res, wallet, input, ip, body) {
     if (!cfg.free) return send(res, 403, { error: 'free launches are not open on this server. Send the request without `wallet` to pay with x402.' });
+    // the wallet named as creator has to be the one that signed this exact launch
+    const parsed = parseProof(body, Math.floor(Date.now() / 1000));
+    if (!parsed.ok) return send(res, 400, { error: parsed.error });
+    const { proof } = parsed;
+    const message = launchMessage({ domain: cfg.signDomain, creator: wallet, name: input.name, symbol: input.symbol, nonce: proof.nonce, expires: proof.expires });
+    let signed;
+    try {
+      signed = await chain.verifySignature(wallet, message, proof.signature);
+    } catch (e) {
+      console.error('[launch] signature could not be checked:', e?.shortMessage ?? e?.message);
+      return send(res, 503, { error: 'the signature could not be checked right now. Nothing was launched. Send the same request again shortly.' });
+    }
+    if (signed !== true) return send(res, 401, { error: 'the signature is not this wallet signing this launch. Sign exactly the message below with the creator wallet.', message });
     const deps = {
       ...chainDeps(),
       limit(w, from) {
@@ -134,7 +151,7 @@ export function createApp(cfg, chain, store) {
     };
     let out;
     try {
-      out = await runFreeLaunch(deps, wallet, input, ip);
+      out = await runFreeLaunch(deps, wallet, input, ip, proof);
     } catch (e) {
       console.error('[launch] internal error', e);
       return send(res, 500, { error: 'internal error. Send the same request again: a wallet never gets two launches.', retry_same_request: true });
@@ -153,7 +170,7 @@ export function createApp(cfg, chain, store) {
     if (body.wallet !== undefined && !req.headers['payment-signature']) {
       const wallet = cleanWallet(body.wallet);
       if (!wallet) return send(res, 400, { error: 'wallet is not a valid address' });
-      return freeLaunch(res, wallet, parsed.input, String(ip));
+      return freeLaunch(res, wallet, parsed.input, String(ip), body);
     }
 
     const { authorizationIn, payKeyOf } = await import('./chain.js');

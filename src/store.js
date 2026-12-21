@@ -43,6 +43,11 @@ export function openStore(file) {
     },
     /** Every payment this payer ever started that is still on record (paid, open or launched). */
     countFor(payer) { return Object.values(rows).filter((r) => r.payer === payer).length; },
+    /** Rows started since `ms` ago that pass `test`. */
+    count(ms, test) {
+      const since = Date.now() - ms;
+      return Object.values(rows).filter((r) => r.createdAt >= since && test(r)).length;
+    },
     /** Payments started since `ms` ago, by one payer or by everyone. */
     countSince(ms, payer) {
       const since = Date.now() - ms;

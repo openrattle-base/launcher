@@ -77,6 +77,36 @@ export async function runPaidLaunch(deps, payKey, input, auth) {
   return launch(deps, { payKey, payer, input, settleTx: s.tx }, s.headers, false);
 }
 
+/**
+ * A launch nobody pays for: the relayer covers the gas and the named wallet becomes the creator.
+ * The row is keyed by the wallet, so a wallet gets one launch and a repeat of the same request
+ * picks up where the first one stopped instead of launching again.
+ */
+export async function runFreeLaunch(deps, wallet, input, ip) {
+  const { store } = deps;
+  const key = `free:${wallet}`;
+  const seen = store.get(key);
+  if (seen) {
+    if (seen.input.symbol !== input.symbol || seen.input.name !== input.name) {
+      return { kind: 'refused', status: 409, error: seen.status === 'launched'
+        ? `this wallet already launched ${seen.input.name} ($${seen.input.symbol}) here${seen.token ? `: ${seen.token}` : ''}. One free launch per wallet.`
+        : `this wallet has a launch of ${seen.input.name} ($${seen.input.symbol}) in progress. Send that same request again to finish it.` };
+    }
+    return { ...(await resume(deps, seen)), free: true };
+  }
+  const limit = deps.limit(wallet, ip);
+  if (limit) return { kind: 'refused', status: 429, error: limit };
+  if (!store.insert({ payKey: key, payer: wallet, input, free: true, ip })) return { kind: 'refused', status: 409, error: 'this launch is already being processed. Send the same request again in a moment.' };
+  store.setPaid(key, null); // nothing to settle: a restart mid-way resumes at the launch
+  try {
+    await deps.plan(wallet, input);
+  } catch (e) {
+    store.remove(key);
+    return { kind: 'refused', status: e instanceof Refused ? e.status : 500, error: e instanceof Refused ? e.message.replace(' Nothing was charged.', '') : 'the launch could not be prepared.' };
+  }
+  return { ...(await launch(deps, { payKey: key, payer: wallet, input, settleTx: null }, {}, false)), free: true };
+}
+
 async function launch(deps, row, headers, replay) {
   const { store } = deps;
   let sent;

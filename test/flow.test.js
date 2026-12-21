@@ -183,3 +183,105 @@ test('a wallet stays on record after its launch, a removed payment does not coun
   assert.equal(store.countFor('0xdef'), 0);
   assert.equal(readConfig({ LAUNCH_ENABLED: '1', RELAYER_KEY: `0x${'1'.repeat(64)}` }).perWallet, 1);
 });
+
+// free launches
+const { runFreeLaunch } = await import('../src/flow.js');
+const { createApp } = await import('../src/server.js');
+const { cleanWallet } = await import('../src/config.js');
+
+test('a free launch never verifies or settles a payment, and the wallet becomes the creator', async () => {
+  const w = world();
+  const out = await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  assert.deepEqual(w.calls, ['plan', 'send']);
+  assert.equal(out.kind, 'launched');
+  assert.equal(out.payer, PAYER);
+  assert.equal(out.free, true);
+});
+
+test('the same free request again returns the same token and sends nothing more', async () => {
+  const w = world();
+  await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  const again = await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  assert.equal(again.kind, 'launched');
+  assert.equal(again.replay, true);
+  assert.deepEqual(w.calls, ['plan', 'send']);
+});
+
+test('a wallet that launched cannot launch a second token for free', async () => {
+  const w = world();
+  await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  const other = await runFreeLaunch(w.deps, PAYER, { name: 'Other', symbol: 'OTH' }, '1.1.1.1');
+  assert.equal(other.kind, 'refused');
+  assert.equal(other.status, 409);
+  assert.deepEqual(w.calls, ['plan', 'send']);
+});
+
+test('a free launch that would fail leaves no record, so the wallet can try again', async () => {
+  const w = world({ plan: async () => { throw new Refused('the launch would fail: x. Nothing was charged.', 400); } });
+  const out = await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  assert.equal(out.kind, 'refused');
+  assert.ok(!out.error.includes('charged'));
+  assert.equal(w.store.get(`free:${PAYER}`), null);
+});
+
+test('a free launch whose send failed is retried by the same request', async () => {
+  let fail = true;
+  const w = world({ send: async (p, i, onSent) => { if (fail) { fail = false; throw new Error('rpc down'); } onSent('0xl', '0xt'); return { hash: '0xl', token: '0xt', status: 'success' }; } });
+  const first = await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  assert.equal(first.kind, 'paid');
+  const second = await runFreeLaunch(w.deps, PAYER, INPUT, '1.1.1.1');
+  assert.equal(second.kind, 'launched');
+});
+
+function http(app, body, headers = {}) {
+  return new Promise((resolve) => {
+    const req = { method: 'POST', url: '/api/launch', headers: { 'x-real-ip': '9.9.9.9', ...headers }, socket: {}, on(ev, fn) { if (ev === 'data') fn(Buffer.from(JSON.stringify(body))); if (ev === 'end') fn(); return this; } };
+    const res = { writeHead(status) { this.status = status; }, end(text) { resolve({ status: this.status, body: JSON.parse(text) }); } };
+    app(req, res);
+  });
+}
+const fakeChain = (sent) => ({
+  relayer: '0xrelayer', payTo: '0xrelayer', balance: async () => 10n ** 18n, context: () => ({}),
+  plan: async () => {},
+  send: async (payer, input, onSent) => { sent.push(payer); onSent('0xl', '0xt'); return { hash: '0xl', token: `0xtoken${sent.length}`, status: 'success' }; },
+  receipt: async () => 'success',
+});
+const CFG = { enabled: true, free: true, freePerDay: 3, freePerIpDay: 2, perWallet: 1, perPayerHour: 5, perDay: 500, priceUsd: '0.05', maxGasEth: 0.0001, siteUrl: 'https://x' };
+const W = (n) => `0x${String(n).padStart(40, '0')}`;
+
+test('over HTTP: free launch works, then the per-connection and per-wallet limits hold', async () => {
+  const sent = [];
+  const app = createApp(CFG, fakeChain(sent), openStore(null));
+  const a = await http(app, { ...INPUT, wallet: W(1) });
+  assert.equal(a.status, 200);
+  assert.equal(a.body.creator, W(1));
+  assert.equal(a.body.payment, undefined);
+  const sameWallet = await http(app, { name: 'B', symbol: 'BBB', wallet: W(1) });
+  assert.equal(sameWallet.status, 409);
+  assert.equal((await http(app, { name: 'C', symbol: 'CCC', wallet: W(2) })).status, 200);
+  const thirdFromSameIp = await http(app, { name: 'D', symbol: 'DDD', wallet: W(3) });
+  assert.equal(thirdFromSameIp.status, 429);
+  assert.equal(sent.length, 2);
+  assert.equal((await http(app, { name: 'E', symbol: 'EEE', wallet: 'nope' })).status, 400);
+});
+
+test('over HTTP: the daily free cap stops launches from new connections too', async () => {
+  const sent = [];
+  const app = createApp({ ...CFG, freePerDay: 1 }, fakeChain(sent), openStore(null));
+  assert.equal((await http(app, { ...INPUT, wallet: W(1) }, { 'x-real-ip': '1.1.1.1' })).status, 200);
+  assert.equal((await http(app, { name: 'B', symbol: 'BBB', wallet: W(2) }, { 'x-real-ip': '2.2.2.2' })).status, 429);
+  assert.equal(sent.length, 1);
+});
+
+test('over HTTP: with free launches off, a wallet in the body is refused and nothing is sent', async () => {
+  const sent = [];
+  const app = createApp({ ...CFG, free: false }, fakeChain(sent), openStore(null));
+  assert.equal((await http(app, { ...INPUT, wallet: W(1) })).status, 403);
+  assert.equal(sent.length, 0);
+});
+
+test('cleanWallet takes an address and nothing else', () => {
+  assert.equal(cleanWallet('0x5AD0012fBaC1803EA140651258AA743bbCF1c87D'), '0x5ad0012fbac1803ea140651258aa743bbcf1c87d');
+  assert.equal(cleanWallet(`0x${'0'.repeat(40)}`), null);
+  assert.equal(cleanWallet('vitalik.eth'), null);
+});

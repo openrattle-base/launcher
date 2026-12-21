@@ -41,6 +41,8 @@ throwaway, unfunded keys, so it cannot spend anything.
 | `PAY_TO` | Where the USDC lands. Defaults to the relayer |
 | `LAUNCH_PRICE_USD` | Price of one launch in USDC. Default `0.05` |
 | `MAX_GAS_ETH` | A launch is refused, before any charge, when its gas would cost more. Default `0.0001` |
+| `FREE_LAUNCH` | `1` opens free launches: a request with `wallet` in the body launches for nothing, the relayer pays the gas and `wallet` becomes the creator. One per wallet |
+| `FREE_PER_DAY`, `FREE_PER_IP_DAY` | Free launch limits. Defaults `300` a day in total and `2` a day per connection |
 | `MAX_PER_WALLET` | Paid launches one wallet may ever make. Default `1`; `0` lifts the limit |
 | `MAX_PER_PAYER_HOUR`, `MAX_PER_DAY` | Limits. Defaults `5` and `500` |
 | `RPC_URL`, `PORT`, `DATA_FILE`, `SITE_URL` | Base RPC, port, payment file, public address |

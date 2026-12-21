@@ -30,6 +30,10 @@ export function readConfig(env = process.env) {
   const perDay = Number(get('MAX_PER_DAY') || '500');
   // paid launches one wallet may ever make through this service; 0 lifts the limit
   const perWallet = Number(get('MAX_PER_WALLET') || '1');
+  // free launches: nobody pays, the relayer covers the gas. Off unless FREE_LAUNCH=1.
+  const free = get('FREE_LAUNCH') === '1';
+  const freePerDay = Number(get('FREE_PER_DAY') || '300');
+  const freePerIpDay = Number(get('FREE_PER_IP_DAY') || '2');
   const common = {
     port: Number(get('PORT') || '3190'),
     rpcUrl: get('RPC_URL') || 'https://mainnet.base.org',
@@ -37,13 +41,19 @@ export function readConfig(env = process.env) {
     dataFile: get('DATA_FILE') || './data/payments.json',
   };
   if (missing.length) return { enabled: false, missing, ...common };
-  return { enabled: true, key, payTo: payTo || null, priceUsd, maxGasEth, perPayerHour, perDay, perWallet, ...common };
+  return { enabled: true, key, payTo: payTo || null, priceUsd, maxGasEth, perPayerHour, perDay, perWallet, free, freePerDay, freePerIpDay, ...common };
 }
 
 /** USDC has 6 decimals: "0.05" is 50000. */
 export function priceAtomic(priceUsd) {
   const [whole, frac = ''] = String(priceUsd).split('.');
   return (BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, '0').slice(0, 6))).toString();
+}
+
+/** The wallet a free launch names as creator: a plain address, lowercased. Null when it is not one. */
+export function cleanWallet(v) {
+  const text = String(v ?? '').trim();
+  return ADDRESS.test(text) && !/^0x0{40}$/i.test(text) ? text.toLowerCase() : null;
 }
 
 export const cleanSymbol = (v) => String(v ?? '').replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 10);

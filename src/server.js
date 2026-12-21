@@ -4,11 +4,13 @@
 //   POST /api/launch   body { name, symbol, description?, link?, image? }
 //                      without a payment: 402 with a PAYMENT-REQUIRED header (x402 v2)
 //                      with PAYMENT-SIGNATURE: charges the USDC, launches, answers with the token
+//                      with `wallet` in the body and free launches on: launches for nothing, the
+//                      relayer pays the gas and `wallet` becomes the creator. One per wallet.
 import { createServer } from 'node:http';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { NETWORK, ROUTE, USDC, INPUT_SCHEMA, parseBody, readConfig } from './config.js';
-import { runPaidLaunch } from './flow.js';
+import { NETWORK, ROUTE, USDC, INPUT_SCHEMA, cleanWallet, parseBody, readConfig } from './config.js';
+import { runFreeLaunch, runPaidLaunch } from './flow.js';
 import { openStore } from './store.js';
 
 const MAX_BODY = 8 * 1024;
@@ -51,15 +53,18 @@ export function createApp(cfg, chain, store) {
   const limited = limiter();
   const scan = (hash) => `https://basescan.org/tx/${hash}`;
   const payment = (payer, tx) => ({ payer, amount_usdc: cfg.priceUsd, tx, basescan: tx ? scan(tx) : null });
+  const DAY = 24 * 60 * 60_000;
+  const freeToday = () => store.count(DAY, (r) => r.free);
 
   async function status() {
     if (!cfg.enabled) return { live: false, reason: 'not configured', network: NETWORK, asset: USDC };
     let funded = null;
     try { funded = (await chain.balance()) >= BigInt(Math.round(cfg.maxGasEth * 2e18)); } catch { /* unknown */ }
-    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, price_usdc: cfg.priceUsd, per_wallet: cfg.perWallet, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA };
+    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, free: cfg.free && freeToday() < cfg.freePerDay, price_usdc: cfg.priceUsd, per_wallet: cfg.perWallet, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA };
   }
 
   function reply(res, out) {
+    if (out.free) return replyFree(res, out);
     switch (out.kind) {
       case 'launched':
         return send(res, 200, {
@@ -87,6 +92,56 @@ export function createApp(cfg, chain, store) {
     }
   }
 
+  function replyFree(res, out) {
+    switch (out.kind) {
+      case 'launched':
+        return send(res, 200, {
+          ok: true, status: 'launched', token: out.token, name: out.input.name, symbol: out.input.symbol, creator: out.payer,
+          launch_tx: out.launchTx, url: `https://www.clanker.world/clanker/${out.token}`, basescan: scan(out.launchTx), ...(out.replay ? { replay: true } : {}),
+        });
+      case 'pending':
+        return send(res, 202, { ok: false, status: 'pending', launch_tx: out.launchTx, basescan: scan(out.launchTx), retry_same_request: true, message: 'The launch was sent and is not confirmed yet. Send this same request again in a minute to get the result.' });
+      case 'paid':
+        console.error('[launch] free, not launched:', out.payer, out.reason);
+        return send(res, 502, { ok: false, status: 'not_launched', retry_same_request: true, message: 'The launch did not go through. Send this same request again to retry it.' });
+      case 'uncertain':
+        console.error('[launch] free, uncertain send:', out.payer, out.reason);
+        return send(res, 502, { ok: false, status: 'uncertain', message: `The launch may or may not have been sent. It is not retried automatically, because a second send could launch a second token. Check ${cfg.siteUrl} for contact.` });
+      default:
+        return send(res, out.status ?? 500, { error: out.error ?? 'internal error' });
+    }
+  }
+
+  const chainDeps = () => ({
+    nowS: () => Math.floor(Date.now() / 1000),
+    store,
+    authorizationUsed: async () => null,
+    plan: (payer, input) => chain.plan(payer, input),
+    send: (payer, input, onSent) => chain.send(payer, input, onSent),
+    receipt: (hash) => chain.receipt(hash),
+  });
+
+  async function freeLaunch(res, wallet, input, ip) {
+    if (!cfg.free) return send(res, 403, { error: 'free launches are not open on this server. Send the request without `wallet` to pay with x402.' });
+    const deps = {
+      ...chainDeps(),
+      limit(w, from) {
+        if (store.countFor(w) > 0) return 'this wallet already used its launch here. One free launch per wallet.';
+        if (store.count(DAY, (r) => r.free && r.ip === from) >= cfg.freePerIpDay) return 'the free launch limit for your connection is reached for today.';
+        if (freeToday() >= cfg.freePerDay) return 'today\'s free launches are used up. Try again tomorrow, or launch from your own wallet.';
+        return null;
+      },
+    };
+    let out;
+    try {
+      out = await runFreeLaunch(deps, wallet, input, ip);
+    } catch (e) {
+      console.error('[launch] internal error', e);
+      return send(res, 500, { error: 'internal error. Send the same request again: a wallet never gets two launches.', retry_same_request: true });
+    }
+    return replyFree(res, { ...out, free: true });
+  }
+
   async function launch(req, res) {
     if (!cfg.enabled) return send(res, 503, { error: 'launches are not enabled on this server yet' });
     const ip = req.headers['x-real-ip'] ?? req.socket.remoteAddress ?? '';
@@ -95,6 +150,11 @@ export function createApp(cfg, chain, store) {
     try { body = await readJson(req); } catch (e) { return send(res, e.status ?? 400, { error: e.message }); }
     const parsed = parseBody(body);
     if (!parsed.ok) return send(res, 400, { error: parsed.error });
+    if (body.wallet !== undefined && !req.headers['payment-signature']) {
+      const wallet = cleanWallet(body.wallet);
+      if (!wallet) return send(res, 400, { error: 'wallet is not a valid address' });
+      return freeLaunch(res, wallet, parsed.input, String(ip));
+    }
 
     const { authorizationIn, payKeyOf } = await import('./chain.js');
     const ctx = chain.context(req, body);
@@ -164,7 +224,7 @@ if (direct) {
     const { createChain } = await import('./chain.js');
     chain = createChain(cfg);
     chain.init().catch((e) => console.error('[launch] x402 server did not start:', e.message));
-    console.log(`[launch] relayer ${chain.relayer}, payments to ${chain.payTo}, ${cfg.priceUsd} USDC a launch`);
+    console.log(`[launch] relayer ${chain.relayer}, payments to ${chain.payTo}, ${cfg.priceUsd} USDC a launch, free launches ${cfg.free ? `on (${cfg.freePerDay} a day)` : 'off'}`);
   } else {
     console.log(`[launch] disabled, missing: ${cfg.missing.join(', ')}`);
   }

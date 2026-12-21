@@ -28,6 +28,8 @@ export function readConfig(env = process.env) {
   if (!(maxGasEth > 0 && maxGasEth <= 0.01)) missing.push('MAX_GAS_ETH');
   const perPayerHour = Number(get('MAX_PER_PAYER_HOUR') || '5');
   const perDay = Number(get('MAX_PER_DAY') || '500');
+  // paid launches one wallet may ever make through this service; 0 lifts the limit
+  const perWallet = Number(get('MAX_PER_WALLET') || '1');
   const common = {
     port: Number(get('PORT') || '3190'),
     rpcUrl: get('RPC_URL') || 'https://mainnet.base.org',
@@ -35,7 +37,7 @@ export function readConfig(env = process.env) {
     dataFile: get('DATA_FILE') || './data/payments.json',
   };
   if (missing.length) return { enabled: false, missing, ...common };
-  return { enabled: true, key, payTo: payTo || null, priceUsd, maxGasEth, perPayerHour, perDay, ...common };
+  return { enabled: true, key, payTo: payTo || null, priceUsd, maxGasEth, perPayerHour, perDay, perWallet, ...common };
 }
 
 /** USDC has 6 decimals: "0.05" is 50000. */

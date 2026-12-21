@@ -172,3 +172,14 @@ test('token: the payer is the token admin and the launch is tagged with the open
   assert.deepEqual(t.metadata, { description: 'd', socialMediaUrls: [{ platform: 'website', url: 'https://a.b/' }] });
   assert.equal(t.devBuy, undefined);
 });
+
+test('a wallet stays on record after its launch, a removed payment does not count', () => {
+  const store = openStore(null);
+  store.insert({ payKey: 'a', payer: '0xabc', input: { name: 'A', symbol: 'A' } });
+  store.setLaunched('a', '0xt', '0xh');
+  store.insert({ payKey: 'b', payer: '0xdef', input: { name: 'B', symbol: 'B' } });
+  store.remove('b');
+  assert.equal(store.countFor('0xabc'), 1);
+  assert.equal(store.countFor('0xdef'), 0);
+  assert.equal(readConfig({ LAUNCH_ENABLED: '1', RELAYER_KEY: `0x${'1'.repeat(64)}` }).perWallet, 1);
+});

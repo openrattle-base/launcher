@@ -41,6 +41,8 @@ export function openStore(file) {
       const hit = Object.values(rows).find((r) => r.payer === payer && r.createdAt >= since && (r.input.name.toLowerCase() === name.toLowerCase() || r.input.symbol === symbol));
       return hit ? { token: hit.token, status: hit.status, minutes: Math.max(1, Math.round((Date.now() - hit.createdAt) / 60_000)) } : null;
     },
+    /** Every payment this payer ever started that is still on record (paid, open or launched). */
+    countFor(payer) { return Object.values(rows).filter((r) => r.payer === payer).length; },
     /** Payments started since `ms` ago, by one payer or by everyone. */
     countSince(ms, payer) {
       const since = Date.now() - ms;

@@ -56,7 +56,7 @@ export function createApp(cfg, chain, store) {
     if (!cfg.enabled) return { live: false, reason: 'not configured', network: NETWORK, asset: USDC };
     let funded = null;
     try { funded = (await chain.balance()) >= BigInt(Math.round(cfg.maxGasEth * 2e18)); } catch { /* unknown */ }
-    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, price_usdc: cfg.priceUsd, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA };
+    return { live: funded !== false, reason: funded === false ? 'the relayer needs gas' : null, price_usdc: cfg.priceUsd, per_wallet: cfg.perWallet, network: NETWORK, asset: USDC, pay_to: chain.payTo, relayer: chain.relayer, body: INPUT_SCHEMA };
   }
 
   function reply(res, out) {
@@ -120,6 +120,7 @@ export function createApp(cfg, chain, store) {
         return { ok: true, payer: auth.from };
       },
       limit(payer) {
+        if (cfg.perWallet > 0 && store.countFor(payer) >= cfg.perWallet) return cfg.perWallet === 1 ? 'this wallet already used its launch here: one paid launch per wallet.' : `this wallet already used its ${cfg.perWallet} launches here.`;
         if (store.countSince(60 * 60_000, payer) >= cfg.perPayerHour) return `launch limit reached (${cfg.perPayerHour} an hour per wallet).`;
         if (store.countSince(24 * 60 * 60_000) >= cfg.perDay) return 'the daily launch limit of this service is reached. Try again tomorrow.';
         return null;
